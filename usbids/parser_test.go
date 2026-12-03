@@ -1,8 +1,13 @@
 package usbid
 
 import (
+	"bufio"
+	"errors"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -293,5 +298,87 @@ func TestParseRejectsMissingIDSeparators(t *testing.T) {
 				t.Errorf("valid tab-separated hierarchy did not recover: %q", got)
 			}
 		})
+	}
+}
+
+// A reader may return valid bytes and an error in the same Read call.
+type failingDBReader struct {
+	contents string
+	err      error
+}
+
+func (reader *failingDBReader) Read(buffer []byte) (int, error) {
+	count := copy(buffer, reader.contents)
+	reader.contents = reader.contents[count:]
+	if len(reader.contents) == 0 {
+		return count, reader.err
+	}
+	return count, nil
+}
+
+func TestParseReadFailureDiscardsPartialDatabase(t *testing.T) {
+	readErr := errors.New("database read failed")
+	for _, contents := range []string{"", testDB, strings.TrimSuffix(testDB, "\n")} {
+		t.Run(fmt.Sprintf("bytes_%d", len(contents)), func(t *testing.T) {
+			vendors, err := Parse(&failingDBReader{contents: contents, err: readErr})
+			if !errors.Is(err, readErr) {
+				t.Fatalf("Parse error = %v, want wrapped read error", err)
+			}
+			if !strings.Contains(err.Error(), "scanning usb.ids") {
+				t.Errorf("Parse error lacks operation context: %v", err)
+			}
+			if vendors != nil {
+				t.Fatalf("Parse returned partial database after read failure: %#v", vendors)
+			}
+		})
+	}
+}
+
+func TestParseDataWithEOF(t *testing.T) {
+	contents := strings.TrimSuffix(testDB, "\n")
+	want, err := Parse(strings.NewReader(contents))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := Parse(&failingDBReader{contents: contents, err: io.EOF})
+	if err != nil {
+		t.Fatalf("Parse returned error with final data and EOF: %v", err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("Parse lost data returned with EOF: got %#v, want %#v", got, want)
+	}
+}
+
+func TestLoadDBParseFailurePreservesDatabase(t *testing.T) {
+	original := Vendors
+	t.Cleanup(func() { Vendors = original })
+	const vendorID ID = 0x1234
+	const deviceID ID = 0x5678
+	Vendors = map[ID]Vendor{
+		vendorID: {Name: "Retained Vendor", Devices: map[ID]Device{
+			deviceID: {Name: "Retained Device", Interfaces: map[ID]Interface{
+				0: {Name: "Retained Interface"},
+			}},
+		}},
+	}
+	retained := Vendors
+	path := filepath.Join(t.TempDir(), "invalid.ids")
+	// A valid prefix ensures this exercises partial parsing, not just empty input.
+	contents := testDB + "ffff  " + strings.Repeat("x", bufio.MaxScanTokenSize) + "\n"
+	if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	vendors, err := loadDB(path)
+	if !errors.Is(err, bufio.ErrTooLong) {
+		t.Fatalf("loadDB error = %v, want wrapped scanner token error", err)
+	}
+	if vendors != nil {
+		t.Fatalf("loadDB returned partial database: %#v", vendors)
+	}
+	if !reflect.DeepEqual(Vendors, retained) {
+		t.Fatalf("failed reload changed database: got %#v, want %#v", Vendors, retained)
+	}
+	if LookupDevice(vendorID, deviceID) != "Retained Device" {
+		t.Fatal("failed reload changed device lookup")
 	}
 }
